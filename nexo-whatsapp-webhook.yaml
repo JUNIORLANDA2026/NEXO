@@ -1,0 +1,36 @@
+openapi: 3.0.0
+info:
+  title: Enviar respuesta de NEXO hacia WhatsApp
+  version: 1.0.0
+servers:
+  - url: https://TU-PROYECTO.vercel.app
+paths:
+  /api/enviar-whatsapp:
+    post:
+      summary: Recibe el sessionId y la respuesta de NEXO para despacharla.
+      operationId: enviar_respuesta_nexo_whatsapp
+      parameters:
+        - name: orgId
+          in: header
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - sessionId
+                - message
+              properties:
+                sessionId:
+                  type: string
+                message:
+                  type: string
+                ticketId:
+                  type: string
+      responses:
+        "200":
+          description: Mensaje recibido correctamente
