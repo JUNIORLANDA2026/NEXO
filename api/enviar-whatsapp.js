@@ -74,11 +74,10 @@ async function postToZoho(targetUrl, orgId, accessToken, payload) {
 function buildTargets(sessionId, ticketId, message) {
   const targets = [];
   if (sessionId) {
-    const imUrl = `https://desk.zoho.com/api/v1/im/sessions/${sessionId}/messages`;
-    targets.push(
-      { targetUrl: imUrl, body: { type: "text", content: message } },
-      { targetUrl: imUrl, body: { content: message } }
-    );
+    targets.push({
+      targetUrl: `https://desk.zoho.com/api/v1/im/sessions/${sessionId}/messages`,
+      body: { type: "text", content: message }
+    });
   }
   if (ticketId) {
     targets.push({
