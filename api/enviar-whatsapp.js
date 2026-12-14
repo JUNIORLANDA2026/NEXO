@@ -11,7 +11,9 @@ function normalizeText(value) {
       .trim();
   }
   if (typeof value === "object") {
-    return (value.value ?? value.label ?? value.name ?? JSON.stringify(value)).toString().trim();
+    return (value.value ?? value.label ?? value.name ?? JSON.stringify(value))
+      .toString()
+      .trim();
   }
   return String(value).trim();
 }
@@ -62,10 +64,15 @@ export default async function handler(req, res) {
     return res.status(200).json({ ok: true, ignored: true });
   }
 
-  const body =
-    typeof req.body === "string"
-      ? JSON.parse(req.body || "{}")
-      : req.body || {};
+  let body;
+  try {
+    body = typeof req.body === "string" ? JSON.parse(req.body || "{}") : req.body || {};
+  } catch (err) {
+    console.error("NEXO JSON parse error:", err.message);
+    return res.status(400).json({ ok: false, error: "Invalid JSON body" });
+  }
+
+  console.log("NEXO incoming body:", JSON.stringify(body));
 
   if (!body || (Array.isArray(body) && body.length === 0) || Object.keys(body).length === 0) {
     return res.status(200).json({ ok: true, verified: true });
@@ -77,39 +84,57 @@ export default async function handler(req, res) {
     const results = [];
 
     for (const item of items) {
-      const payload = item.payload || item.data || item;
-      const cf = payload.cf || payload.customFields || {};
+      const payload = item?.payload || item?.data || item || {};
+      const cf = payload?.cf || payload?.customFields || {};
+      const meta = payload?.meta || {};
 
       const orgId =
         req.headers["orgid"] ||
-        item.orgId ||
-        payload.orgId ||
+        item?.orgId ||
+        payload?.orgId ||
         process.env.ZOHO_ORG_ID ||
         "718294213";
 
       const rawSessionId =
-        payload.sessionId ??
-        cf.cf_session_id_whats_app ??
-        cf.cf_session_id_whatsapp ??
-        payload.cf_session_id_whats_app ??
-        payload.cf_session_id_whatsapp;
+        item?.sessionId ??
+        payload?.sessionId ??
+        cf?.cf_session_id_whats_app ??
+        cf?.cf_session_id_whatsapp ??
+        payload?.cf_session_id_whats_app ??
+        payload?.cf_session_id_whatsapp;
 
       const rawMessage =
-        payload.message ??
-        cf.cf_respuesta_nexo ??
-        payload.cf_respuesta_nexo;
+        item?.message ??
+        item?.text ??
+        item?.reply ??
+        payload?.message ??
+        payload?.reply ??
+        cf?.cf_respuesta_nexo ??
+        payload?.cf_respuesta_nexo;
+
+      const rawTicketId =
+        item?.ticketId ??
+        payload?.ticketId ??
+        meta?.DESK_TICKET_ID ??
+        payload?.id;
 
       const sessionId = normalizeScalar(rawSessionId);
       const message = normalizeText(rawMessage);
-      const ticketId = normalizeScalar(payload.ticketId ?? payload.id);
+      const ticketId = normalizeScalar(rawTicketId);
 
       if (!message || (!sessionId && !ticketId)) {
+        console.log("NEXO skipped item (missing message or sessionId/ticketId):", {
+          hasMessage: Boolean(message),
+          sessionId: sessionId || null,
+          ticketId: ticketId || null
+        });
         continue;
       }
 
       const tokenData = await getZohoAccessToken();
 
       if (!tokenData.access_token) {
+        console.error("NEXO OAuth failed:", JSON.stringify(tokenData));
         return res.status(200).json({
           ok: false,
           step: "oauth",
@@ -124,6 +149,8 @@ export default async function handler(req, res) {
       const zohoPayload = sessionId
         ? { type: "text", text: message }
         : { channel: "WHATSAPP", content: message, isForward: false };
+
+      console.log("NEXO calling Zoho API:", { targetUrl, sessionId: sessionId || null, ticketId: ticketId || null });
 
       const sendRes = await fetch(targetUrl, {
         method: "POST",
@@ -142,6 +169,8 @@ export default async function handler(req, res) {
       } catch {
         parsed = rawText;
       }
+
+      console.log("NEXO Zoho response:", { status: sendRes.status, ok: sendRes.ok, parsed });
 
       results.push({
         ok: sendRes.ok,
@@ -166,6 +195,7 @@ export default async function handler(req, res) {
       results
     });
   } catch (err) {
+    console.error("NEXO handler error:", err.message);
     return res.status(200).json({
       ok: false,
       error: err.message
