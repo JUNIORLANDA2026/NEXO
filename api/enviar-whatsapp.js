@@ -22,14 +22,18 @@ async function getZohoAccessToken() {
   const tokenData = await tokenRes.json();
   if (tokenData.access_token) {
     cachedToken = tokenData.access_token;
-    tokenExpiresAt = Date.now() + 50 * 60 * 1000; // 50 minutos
+    tokenExpiresAt = Date.now() + 50 * 60 * 1000;
   }
   return tokenData;
 }
 
 export default async function handler(req, res) {
+  if (req.method === "HEAD" || req.method === "GET" || req.method === "OPTIONS") {
+    return res.status(200).json({ ok: true, status: "Webhook NEXO activo" });
+  }
+
   if (req.method !== "POST") {
-    return res.status(405).json({ ok: false, error: "Method not allowed" });
+    return res.status(200).json({ ok: true, ignored: true });
   }
 
   const body =
@@ -37,61 +41,89 @@ export default async function handler(req, res) {
       ? JSON.parse(req.body || "{}")
       : req.body || {};
 
-  const orgId = req.headers["orgid"] || body.orgId || "718294213";
-  const { sessionId, message, ticketId } = body;
-
-  if (!message || (!sessionId && !ticketId)) {
-    return res.status(400).json({
-      ok: false,
-      error: "Faltan parámetros: message y (sessionId o ticketId)"
-    });
+  if (!body || (Array.isArray(body) && body.length === 0) || Object.keys(body).length === 0) {
+    return res.status(200).json({ ok: true, verified: true });
   }
 
+  const items = Array.isArray(body) ? body : [body];
+
   try {
-    const tokenData = await getZohoAccessToken();
+    let lastResult = null;
 
-    if (!tokenData.access_token) {
-      return res.status(429).json({
-        ok: false,
-        step: "oauth",
-        detail: tokenData
+    for (const item of items) {
+      const payload = item.payload || item;
+      const cf = payload.cf || {};
+
+      const orgId =
+        req.headers["orgid"] ||
+        item.orgId ||
+        payload.orgId ||
+        process.env.ZOHO_ORG_ID ||
+        "718294213";
+
+      const sessionId =
+        payload.sessionId ||
+        cf.cf_session_id_whatsapp ||
+        payload.cf_session_id_whatsapp;
+
+      const message =
+        payload.message ||
+        cf.cf_respuesta_nexo ||
+        payload.cf_respuesta_nexo;
+
+      const ticketId = payload.ticketId || payload.id;
+
+      if (!message || (!sessionId && !ticketId)) {
+        continue;
+      }
+
+      const tokenData = await getZohoAccessToken();
+
+      if (!tokenData.access_token) {
+        return res.status(200).json({
+          ok: false,
+          step: "oauth",
+          detail: tokenData
+        });
+      }
+
+      const targetUrl = sessionId
+        ? `https://desk.zoho.com/api/v1/im/sessions/${sessionId}/messages`
+        : `https://desk.zoho.com/api/v1/tickets/${ticketId}/sendReply`;
+
+      const zohoPayload = sessionId
+        ? { type: "text", text: String(message).trim() }
+        : { channel: "WHATSAPP", content: String(message).trim(), isForward: false };
+
+      const sendRes = await fetch(targetUrl, {
+        method: "POST",
+        headers: {
+          Authorization: `Zoho-oauthtoken ${tokenData.access_token}`,
+          orgId: String(orgId),
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify(zohoPayload)
       });
+
+      const rawText = await sendRes.text();
+      let parsed;
+      try {
+        parsed = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        parsed = rawText;
+      }
+
+      lastResult = {
+        ok: sendRes.ok,
+        status: sendRes.status,
+        targetUrl,
+        response: parsed
+      };
     }
 
-    const targetUrl = sessionId
-      ? `https://desk.zoho.com/api/v1/im/sessions/${sessionId}/messages`
-      : `https://desk.zoho.com/api/v1/tickets/${ticketId}/sendReply`;
-
-    const payload = sessionId
-      ? { type: "text", text: message }
-      : { channel: "WHATSAPP", content: message, isForward: false };
-
-    const sendRes = await fetch(targetUrl, {
-      method: "POST",
-      headers: {
-        Authorization: `Zoho-oauthtoken ${tokenData.access_token}`,
-        orgId: String(orgId),
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify(payload)
-    });
-
-    const rawText = await sendRes.text();
-    let parsed;
-    try {
-      parsed = rawText ? JSON.parse(rawText) : {};
-    } catch {
-      parsed = rawText;
-    }
-
-    return res.status(sendRes.status).json({
-      ok: sendRes.ok,
-      status: sendRes.status,
-      targetUrl,
-      response: parsed
-    });
+    return res.status(200).json(lastResult || { ok: true, status: "Webhook NEXO activo" });
   } catch (err) {
-    return res.status(500).json({
+    return res.status(200).json({
       ok: false,
       error: err.message
     });
