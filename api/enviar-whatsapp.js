@@ -1,6 +1,32 @@
 let cachedToken = null;
 let tokenExpiresAt = 0;
 
+function normalizeText(value) {
+  if (value === null || value === undefined) return "";
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => normalizeText(item))
+      .filter(Boolean)
+      .join("\n")
+      .trim();
+  }
+  if (typeof value === "object") {
+    return (value.value ?? value.label ?? value.name ?? JSON.stringify(value)).toString().trim();
+  }
+  return String(value).trim();
+}
+
+function normalizeScalar(value) {
+  if (value === null || value === undefined) return "";
+  if (Array.isArray(value)) {
+    return normalizeScalar(value[0]);
+  }
+  if (typeof value === "object") {
+    return (value.value ?? value.id ?? "").toString().trim();
+  }
+  return String(value).trim();
+}
+
 async function getZohoAccessToken() {
   if (cachedToken && Date.now() < tokenExpiresAt) {
     return { access_token: cachedToken };
@@ -48,11 +74,11 @@ export default async function handler(req, res) {
   const items = Array.isArray(body) ? body : [body];
 
   try {
-    let lastResult = null;
+    const results = [];
 
     for (const item of items) {
-      const payload = item.payload || item;
-      const cf = payload.cf || {};
+      const payload = item.payload || item.data || item;
+      const cf = payload.cf || payload.customFields || {};
 
       const orgId =
         req.headers["orgid"] ||
@@ -61,17 +87,21 @@ export default async function handler(req, res) {
         process.env.ZOHO_ORG_ID ||
         "718294213";
 
-      const sessionId =
-        payload.sessionId ||
-        cf.cf_session_id_whatsapp ||
+      const rawSessionId =
+        payload.sessionId ??
+        cf.cf_session_id_whats_app ??
+        cf.cf_session_id_whatsapp ??
+        payload.cf_session_id_whats_app ??
         payload.cf_session_id_whatsapp;
 
-      const message =
-        payload.message ||
-        cf.cf_respuesta_nexo ||
+      const rawMessage =
+        payload.message ??
+        cf.cf_respuesta_nexo ??
         payload.cf_respuesta_nexo;
 
-      const ticketId = payload.ticketId || payload.id;
+      const sessionId = normalizeScalar(rawSessionId);
+      const message = normalizeText(rawMessage);
+      const ticketId = normalizeScalar(payload.ticketId ?? payload.id);
 
       if (!message || (!sessionId && !ticketId)) {
         continue;
@@ -92,8 +122,8 @@ export default async function handler(req, res) {
         : `https://desk.zoho.com/api/v1/tickets/${ticketId}/sendReply`;
 
       const zohoPayload = sessionId
-        ? { type: "text", text: String(message).trim() }
-        : { channel: "WHATSAPP", content: String(message).trim(), isForward: false };
+        ? { type: "text", text: message }
+        : { channel: "WHATSAPP", content: message, isForward: false };
 
       const sendRes = await fetch(targetUrl, {
         method: "POST",
@@ -113,15 +143,28 @@ export default async function handler(req, res) {
         parsed = rawText;
       }
 
-      lastResult = {
+      results.push({
         ok: sendRes.ok,
         status: sendRes.status,
+        sessionId: sessionId || null,
+        ticketId: ticketId || null,
         targetUrl,
         response: parsed
-      };
+      });
     }
 
-    return res.status(200).json(lastResult || { ok: true, status: "Webhook NEXO activo" });
+    if (results.length === 0) {
+      return res.status(200).json({
+        ok: true,
+        status: "Webhook NEXO activo",
+        skipped: true
+      });
+    }
+
+    return res.status(200).json({
+      ok: results.every((r) => r.ok),
+      results
+    });
   } catch (err) {
     return res.status(200).json({
       ok: false,
