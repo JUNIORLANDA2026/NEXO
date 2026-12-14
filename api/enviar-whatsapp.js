@@ -29,9 +29,13 @@ function normalizeScalar(value) {
   return String(value).trim();
 }
 
-async function getZohoAccessToken() {
-  if (cachedToken && Date.now() < tokenExpiresAt) {
-    return { access_token: cachedToken };
+async function getZohoAccessToken(forceRefresh = false) {
+  if (!forceRefresh && process.env.ZOHO_ACCESS_TOKEN?.trim()) {
+    return { access_token: process.env.ZOHO_ACCESS_TOKEN.trim(), source: "env" };
+  }
+
+  if (!forceRefresh && cachedToken && Date.now() < tokenExpiresAt) {
+    return { access_token: cachedToken, source: "cache" };
   }
 
   const tokenParams = new URLSearchParams({
@@ -52,7 +56,29 @@ async function getZohoAccessToken() {
     cachedToken = tokenData.access_token;
     tokenExpiresAt = Date.now() + 50 * 60 * 1000;
   }
-  return tokenData;
+  return { ...tokenData, source: "oauth" };
+}
+
+async function postToZoho(targetUrl, orgId, accessToken, zohoPayload) {
+  const sendRes = await fetch(targetUrl, {
+    method: "POST",
+    headers: {
+      Authorization: `Zoho-oauthtoken ${accessToken}`,
+      orgId: String(orgId),
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify(zohoPayload)
+  });
+
+  const rawText = await sendRes.text();
+  let parsed;
+  try {
+    parsed = rawText ? JSON.parse(rawText) : {};
+  } catch {
+    parsed = rawText;
+  }
+
+  return { sendRes, parsed };
 }
 
 export default async function handler(req, res) {
@@ -131,7 +157,7 @@ export default async function handler(req, res) {
         continue;
       }
 
-      const tokenData = await getZohoAccessToken();
+      let tokenData = await getZohoAccessToken(false);
 
       if (!tokenData.access_token) {
         console.error("NEXO OAuth failed:", JSON.stringify(tokenData));
@@ -150,27 +176,38 @@ export default async function handler(req, res) {
         ? { type: "text", text: message }
         : { channel: "WHATSAPP", content: message, isForward: false };
 
-      console.log("NEXO calling Zoho API:", { targetUrl, sessionId: sessionId || null, ticketId: ticketId || null });
-
-      const sendRes = await fetch(targetUrl, {
-        method: "POST",
-        headers: {
-          Authorization: `Zoho-oauthtoken ${tokenData.access_token}`,
-          orgId: String(orgId),
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify(zohoPayload)
+      console.log("NEXO calling Zoho API:", {
+        targetUrl,
+        tokenSource: tokenData.source,
+        sessionId: sessionId || null,
+        ticketId: ticketId || null
       });
 
-      const rawText = await sendRes.text();
-      let parsed;
-      try {
-        parsed = rawText ? JSON.parse(rawText) : {};
-      } catch {
-        parsed = rawText;
+      let { sendRes, parsed } = await postToZoho(
+        targetUrl,
+        orgId,
+        tokenData.access_token,
+        zohoPayload
+      );
+
+      if (sendRes.status === 401 && tokenData.source === "env") {
+        console.log("NEXO env access token returned 401, retrying with refresh_token");
+        tokenData = await getZohoAccessToken(true);
+        if (tokenData.access_token) {
+          ({ sendRes, parsed } = await postToZoho(
+            targetUrl,
+            orgId,
+            tokenData.access_token,
+            zohoPayload
+          ));
+        }
       }
 
-      console.log("NEXO Zoho response:", { status: sendRes.status, ok: sendRes.ok, parsed });
+      console.log("NEXO Zoho response:", {
+        status: sendRes.status,
+        ok: sendRes.ok,
+        parsed
+      });
 
       results.push({
         ok: sendRes.ok,
