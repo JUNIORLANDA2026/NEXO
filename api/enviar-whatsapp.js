@@ -1,208 +1,110 @@
-let cachedToken = null;
+let cachedAccessToken = null;
+let cachedRefreshToken = null;
 let tokenExpiresAt = 0;
 
-function normalizeText(value) {
-  if (value === null || value === undefined) return "";
-  if (Array.isArray(value)) {
-    return value.map((item) => normalizeText(item)).filter(Boolean).join("\n").trim();
-  }
-  if (typeof value === "object") {
-    return (value.value ?? value.label ?? value.name ?? JSON.stringify(value)).toString().trim();
-  }
-  return String(value).trim();
-}
-
-function normalizeScalar(value) {
-  if (value === null || value === undefined) return "";
-  if (Array.isArray(value)) return normalizeScalar(value[0]);
-  if (typeof value === "object") {
-    return (value.value ?? value.id ?? "").toString().trim();
-  }
-  return String(value).trim();
-}
-
-async function getZohoAccessToken(forceRefresh = false) {
-  if (!forceRefresh && process.env.ZOHO_ACCESS_TOKEN?.trim()) {
-    return { access_token: process.env.ZOHO_ACCESS_TOKEN.trim(), source: "env" };
-  }
-  if (!forceRefresh && cachedToken && Date.now() < tokenExpiresAt) {
-    return { access_token: cachedToken, source: "cache" };
-  }
-
-  const tokenParams = new URLSearchParams({
-    grant_type: "refresh_token",
-    client_id: process.env.ZOHO_CLIENT_ID,
-    client_secret: process.env.ZOHO_CLIENT_SECRET,
-    refresh_token: process.env.ZOHO_REFRESH_TOKEN
-  });
-
-  const tokenRes = await fetch("https://accounts.zoho.com/oauth/v2/token", {
+async function zohoTokenRequest(params) {
+  const res = await fetch("https://accounts.zoho.com/oauth/v2/token", {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: tokenParams.toString()
+    body: new URLSearchParams(params).toString()
   });
-
-  const tokenData = await tokenRes.json();
-  if (tokenData.access_token) {
-    cachedToken = tokenData.access_token;
-    tokenExpiresAt = Date.now() + 50 * 60 * 1000;
-  }
-  return { ...tokenData, source: "oauth" };
+  return res.json();
 }
 
-async function postToZoho(targetUrl, orgId, accessToken, payload) {
-  const res = await fetch(targetUrl, {
-    method: "POST",
-    headers: {
-      Authorization: `Zoho-oauthtoken ${accessToken}`,
-      orgId: String(orgId),
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify(payload)
-  });
+async function getAccessToken() {
+  if (cachedAccessToken && Date.now() < tokenExpiresAt) {
+    return { token: cachedAccessToken };
+  }
 
-  const rawText = await res.text();
-  let parsed;
-  try {
-    parsed = rawText ? JSON.parse(rawText) : {};
-  } catch {
-    parsed = rawText;
-  }
-  return { res, parsed };
-}
+  const client_id = process.env.ZOHO_CLIENT_ID?.trim();
+  const client_secret = process.env.ZOHO_CLIENT_SECRET?.trim();
+  const refresh_token = cachedRefreshToken || process.env.ZOHO_REFRESH_TOKEN?.trim();
 
-function buildTargets(sessionId, ticketId, message) {
-  const targets = [];
-  if (sessionId) {
-    targets.push({
-      targetUrl: `https://desk.zoho.com/api/v1/im/sessions/${sessionId}/messages`,
-      body: { type: "text", content: message }
+  if (refresh_token && client_id && client_secret) {
+    const data = await zohoTokenRequest({
+      grant_type: "refresh_token",
+      client_id,
+      client_secret,
+      refresh_token
     });
+    if (data.access_token) {
+      cachedAccessToken = data.access_token;
+      tokenExpiresAt = Date.now() + 50 * 60 * 1000;
+      return { token: cachedAccessToken, newRefreshToken: data.refresh_token || null };
+    }
   }
-  if (ticketId) {
-    targets.push({
-      targetUrl: `https://desk.zoho.com/api/v1/tickets/${ticketId}/sendReply`,
-      body: { channel: "WHATSAPP", content: message, isForward: false }
+
+  const code = process.env.ZOHO_GRANT_CODE?.trim();
+  if (code && client_id && client_secret) {
+    const data = await zohoTokenRequest({
+      grant_type: "authorization_code",
+      client_id,
+      client_secret,
+      code
     });
+    if (data.access_token) {
+      cachedAccessToken = data.access_token;
+      cachedRefreshToken = data.refresh_token || null;
+      tokenExpiresAt = Date.now() + 50 * 60 * 1000;
+      return {
+        token: cachedAccessToken,
+        saveThisAs_ZOHO_REFRESH_TOKEN: data.refresh_token || null
+      };
+    }
+    return { error: data };
   }
-  return targets;
+
+  const manual = process.env.ZOHO_ACCESS_TOKEN?.trim();
+  if (manual) return { token: manual };
+
+  return { error: "Faltan ZOHO_CLIENT_ID, ZOHO_CLIENT_SECRET y ZOHO_GRANT_CODE o ZOHO_REFRESH_TOKEN" };
 }
 
 export default async function handler(req, res) {
-  if (["HEAD", "GET", "OPTIONS"].includes(req.method)) {
-    return res.status(200).json({ ok: true, status: "Webhook NEXO activo" });
-  }
   if (req.method !== "POST") {
-    return res.status(200).json({ ok: true, ignored: true });
+    return res.status(200).json({ ok: true, status: "NEXO activo" });
   }
 
-  let body;
+  const body = typeof req.body === "string" ? JSON.parse(req.body || "{}") : req.body || {};
+  const orgId = String(req.headers["orgid"] || body.orgId || process.env.ZOHO_ORG_ID || "718294213");
+  const ticketId = String(body.ticketId || "").trim();
+  const message = String(body.message || body.text || "").trim();
+
+  if (!ticketId || !message) {
+    return res.status(400).json({ ok: false, error: "Envía ticketId y message" });
+  }
+
+  const auth = await getAccessToken();
+  if (!auth.token) {
+    return res.status(200).json({ ok: false, step: "oauth", detail: auth.error });
+  }
+
+  const zRes = await fetch(`https://desk.zoho.com/api/v1/tickets/${ticketId}/sendReply`, {
+    method: "POST",
+    headers: {
+      Authorization: `Zoho-oauthtoken ${auth.token}`,
+      orgId,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      channel: "WHATSAPP",
+      content: message,
+      isForward: false
+    })
+  });
+
+  const raw = await zRes.text();
+  let parsed;
   try {
-    body = typeof req.body === "string" ? JSON.parse(req.body || "{}") : req.body || {};
-  } catch (err) {
-    console.error("NEXO JSON parse error:", err.message);
-    return res.status(400).json({ ok: false, error: "Invalid JSON body" });
+    parsed = raw ? JSON.parse(raw) : {};
+  } catch {
+    parsed = raw;
   }
 
-  if (!body || (Array.isArray(body) && body.length === 0) || Object.keys(body).length === 0) {
-    return res.status(200).json({ ok: true, verified: true });
-  }
-
-  const items = Array.isArray(body) ? body : [body];
-
-  try {
-    const results = [];
-
-    for (const item of items) {
-      const payload = item?.payload || item?.data || item || {};
-      const cf = payload?.cf || payload?.customFields || {};
-      const meta = payload?.meta || {};
-
-      const orgId =
-        req.headers["orgid"] ||
-        item?.orgId ||
-        payload?.orgId ||
-        process.env.ZOHO_ORG_ID ||
-        "718294213";
-
-      const sessionId = normalizeScalar(
-        item?.sessionId ?? payload?.sessionId ?? cf?.cf_session_id_whats_app ?? cf?.cf_session_id_whatsapp
-      );
-      const message = normalizeText(
-        item?.message ?? item?.text ?? item?.reply ?? payload?.message ?? payload?.reply ?? cf?.cf_respuesta_nexo
-      );
-      const ticketId = normalizeScalar(
-        item?.ticketId ?? payload?.ticketId ?? meta?.DESK_TICKET_ID ?? payload?.id
-      );
-
-      if (!message || (!sessionId && !ticketId)) {
-        continue;
-      }
-
-      let tokenData = await getZohoAccessToken(false);
-      if (!tokenData.access_token) {
-        console.error("NEXO OAuth failed:", JSON.stringify(tokenData));
-        return res.status(200).json({ ok: false, step: "oauth", detail: tokenData });
-      }
-
-      const targets = buildTargets(sessionId, ticketId, message);
-      let lastOutcome = null;
-
-      for (const target of targets) {
-        let { res: zRes, parsed } = await postToZoho(
-          target.targetUrl,
-          orgId,
-          tokenData.access_token,
-          target.body
-        );
-
-        if (zRes.status === 401 && tokenData.source === "env") {
-          tokenData = await getZohoAccessToken(true);
-          if (tokenData.access_token) {
-            ({ res: zRes, parsed } = await postToZoho(
-              target.targetUrl,
-              orgId,
-              tokenData.access_token,
-              target.body
-            ));
-          }
-        }
-
-        lastOutcome = {
-          ok: zRes.ok,
-          status: zRes.status,
-          sessionId: sessionId || null,
-          ticketId: ticketId || null,
-          targetUrl: target.targetUrl,
-          response: parsed
-        };
-
-        console.log("NEXO Zoho attempt:", {
-          targetUrl: target.targetUrl,
-          status: zRes.status,
-          ok: zRes.ok
-        });
-
-        if (zRes.ok || (zRes.status !== 422 && zRes.status !== 404)) {
-          break;
-        }
-      }
-
-      if (lastOutcome) {
-        results.push(lastOutcome);
-      }
-    }
-
-    if (results.length === 0) {
-      return res.status(200).json({ ok: true, status: "Webhook NEXO activo", skipped: true });
-    }
-
-    return res.status(200).json({
-      ok: results.every((r) => r.ok),
-      results
-    });
-  } catch (err) {
-    console.error("NEXO handler error:", err.message);
-    return res.status(200).json({ ok: false, error: err.message });
-  }
+  return res.status(200).json({
+    ok: zRes.ok,
+    status: zRes.status,
+    saveThisAs_ZOHO_REFRESH_TOKEN: auth.saveThisAs_ZOHO_REFRESH_TOKEN || undefined,
+    response: parsed
+  });
 }
