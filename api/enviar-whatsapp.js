@@ -71,7 +71,6 @@ export default async function handler(req, res) {
   const orgId = /^\d+$/.test(rawOrgId) ? rawOrgId : (process.env.ZOHO_ORG_ID || "718294213");
 
   const sessionId = String(body.sessionId || payload.sessionId || "").trim();
-  const channelId = String(body.channelId || payload.channelId || "13081000000016181").trim();
   const message = String(body.message || body.text || payload.message || payload.text || "").trim();
 
   if (!sessionId || !message) {
@@ -100,9 +99,6 @@ export default async function handler(req, res) {
       "Content-Type": "application/json"
     },
     body: JSON.stringify({
-      sessionId,
-      channelId,
-      messageType: "TEXT",
       text: message
     })
   });
