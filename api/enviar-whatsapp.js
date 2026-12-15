@@ -19,12 +19,11 @@ async function getAccessToken() {
   const client_id = process.env.ZOHO_CLIENT_ID?.trim();
   const client_secret = process.env.ZOHO_CLIENT_SECRET?.trim();
   const refresh_token = cachedRefreshToken || process.env.ZOHO_REFRESH_TOKEN?.trim();
-  const code = process.env.ZOHO_GRANT_CODE?.trim();
 
   const missing = [
     !client_id && "ZOHO_CLIENT_ID",
     !client_secret && "ZOHO_CLIENT_SECRET",
-    !refresh_token && !code && "ZOHO_REFRESH_TOKEN o ZOHO_GRANT_CODE"
+    !refresh_token && "ZOHO_REFRESH_TOKEN"
   ].filter(Boolean);
 
   if (missing.length > 0) {
@@ -37,77 +36,50 @@ async function getAccessToken() {
     };
   }
 
-  if (refresh_token) {
-    const data = await zohoTokenRequest({
-      grant_type: "refresh_token",
-      client_id,
-      client_secret,
-      refresh_token
-    });
+  const data = await zohoTokenRequest({
+    grant_type: "refresh_token",
+    client_id,
+    client_secret,
+    refresh_token
+  });
 
-    if (data.access_token) {
-      cachedAccessToken = data.access_token;
-      if (data.refresh_token) {
-        cachedRefreshToken = data.refresh_token;
-      }
-      tokenExpiresAt = Date.now() + 50 * 60 * 1000;
-      return {
-        token: cachedAccessToken,
-        saveThisAs_ZOHO_REFRESH_TOKEN: data.refresh_token || undefined
-      };
-    }
-
-    return {
-      error: {
-        grant_type: "refresh_token",
-        detail: data
-      }
-    };
+  if (data.access_token) {
+    cachedAccessToken = data.access_token;
+    if (data.refresh_token) cachedRefreshToken = data.refresh_token;
+    tokenExpiresAt = Date.now() + 50 * 60 * 1000;
+    return { token: cachedAccessToken };
   }
 
-  if (code) {
-    const data = await zohoTokenRequest({
-      grant_type: "authorization_code",
-      client_id,
-      client_secret,
-      code
-    });
-
-    if (data.access_token) {
-      cachedAccessToken = data.access_token;
-      if (data.refresh_token) {
-        cachedRefreshToken = data.refresh_token;
-      }
-      tokenExpiresAt = Date.now() + 50 * 60 * 1000;
-      return {
-        token: cachedAccessToken,
-        saveThisAs_ZOHO_REFRESH_TOKEN: data.refresh_token || undefined
-      };
-    }
-
-    return {
-      error: {
-        grant_type: "authorization_code",
-        detail: data
-      }
-    };
-  }
-
-  return { error: { message: "No fue posible obtener access_token" } };
+  return { error: { grant_type: "refresh_token", detail: data } };
 }
 
 export default async function handler(req, res) {
   if (req.method !== "POST") {
-    return res.status(200).json({ ok: true, status: "NEXO activo" });
+    return res.status(200).json({ ok: true, status: "NEXO IM activo" });
   }
 
-  const body = typeof req.body === "string" ? JSON.parse(req.body || "{}") : req.body || {};
-  const orgId = String(req.headers["orgid"] || body.orgId || process.env.ZOHO_ORG_ID || "718294213");
-  const ticketId = String(body.ticketId || "").trim();
-  const message = String(body.message || body.text || "").trim();
+  let body = {};
+  try {
+    body = typeof req.body === "string" ? JSON.parse(req.body || "{}") : req.body || {};
+  } catch {
+    return res.status(400).json({ ok: false, error: "JSON inválido en el cuerpo de la solicitud" });
+  }
 
-  if (!ticketId || !message) {
-    return res.status(400).json({ ok: false, error: "Envía ticketId y message" });
+  const payload = body.payload || body;
+
+  const rawOrgId = String(req.headers["orgid"] || body.orgId || payload.orgId || "").trim();
+  const orgId = /^\d+$/.test(rawOrgId) ? rawOrgId : (process.env.ZOHO_ORG_ID || "718294213");
+
+  const sessionId = String(body.sessionId || payload.sessionId || "").trim();
+  const channelId = String(body.channelId || payload.channelId || "13081000000016181").trim();
+  const message = String(body.message || body.text || payload.message || payload.text || "").trim();
+
+  if (!sessionId || !message) {
+    return res.status(400).json({
+      ok: false,
+      error: "Envía sessionId y message",
+      received: { hasSessionId: Boolean(sessionId), hasMessage: Boolean(message) }
+    });
   }
 
   const auth = await getAccessToken();
@@ -115,7 +87,12 @@ export default async function handler(req, res) {
     return res.status(200).json({ ok: false, step: "oauth", detail: auth.error });
   }
 
-  const zRes = await fetch(`https://desk.zoho.com/api/v1/tickets/${ticketId}/sendReply`, {
+  const imUrl = (
+    process.env.ZOHO_IM_SEND_URL ||
+    `https://desk.zoho.com/api/v1/im/sessions/${sessionId}/messages`
+  ).replace("{sessionId}", sessionId);
+
+  const zRes = await fetch(imUrl, {
     method: "POST",
     headers: {
       Authorization: `Zoho-oauthtoken ${auth.token}`,
@@ -123,9 +100,10 @@ export default async function handler(req, res) {
       "Content-Type": "application/json"
     },
     body: JSON.stringify({
-      channel: "WHATSAPP",
-      content: message,
-      isForward: false
+      sessionId,
+      channelId,
+      messageType: "TEXT",
+      text: message
     })
   });
 
@@ -140,7 +118,7 @@ export default async function handler(req, res) {
   return res.status(200).json({
     ok: zRes.ok,
     status: zRes.status,
-    saveThisAs_ZOHO_REFRESH_TOKEN: auth.saveThisAs_ZOHO_REFRESH_TOKEN,
+    endpointUsed: imUrl,
     response: parsed
   });
 }
